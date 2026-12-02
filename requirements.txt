@@ -1,0 +1,6 @@
+streamlit>=1.36
+pandas>=2.0
+pillow>=10.0
+extra-streamlit-components>=0.1.71
+psycopg[binary]>=3.2
+psycopg-pool>=3.2
