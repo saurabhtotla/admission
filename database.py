@@ -327,10 +327,12 @@ def get_student(name):
         return dict(row) if row else None
 
 
-def add_student(name, mobile, address, admission_date, education, gender, time_slot, photo_bytes=None):
+def add_student(name, mobile, address, admission_date, education, gender, time_slot, photo_bytes=None, seat_number=None):
     if not str(name).strip():
         raise ValueError("Student name is required.")
     with get_connection() as conn:
+        if seat_number is not None:
+            _assign_seat(conn, int(seat_number), str(name).strip())
         conn.execute("""
             INSERT INTO student_details
                 (student_name, mobile, address, admission_date, education, image,
@@ -347,10 +349,12 @@ def update_student(student_id, name, mobile, address, admission_date, education,
     if not str(name).strip():
         raise ValueError("Student name is required.")
     with get_connection() as conn:
-        existing = conn.execute("SELECT id FROM student_details WHERE id=?", (int(student_id),)).fetchone()
+        existing = conn.execute("SELECT id, student_name FROM student_details WHERE id=?", (int(student_id),)).fetchone()
         if not existing:
             raise ValueError("Student record was not found.")
         withdraw_date = None if active else date.today().isoformat()
+        if not active:
+            _release_student_seats(conn, existing["student_name"], str(name).strip())
         conn.execute("""
             UPDATE student_details
             SET student_name=?, mobile=?, address=?, admission_date=?, education=?, gender=?, time_slot=?,
@@ -417,6 +421,59 @@ def get_student_payments(student_name):
 
 
 # -------------------- Seats --------------------
+SEAT_AVAILABLE = "Available"
+SEAT_OCCUPIED = "Occupied"
+
+
+def get_available_seats():
+    """Seat numbers marked available in seat_status."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT seat_number FROM seat_status WHERE lower(trim(status))=? AND seat_number IS NOT NULL ORDER BY seat_number",
+            (SEAT_AVAILABLE,),
+        ).fetchall()
+        return [int(row["seat_number"]) for row in rows]
+
+
+def _assign_seat(conn, seat_number, student_name):
+    """Mark seat occupied and assign it to student; caller owns the transaction."""
+    row = conn.execute(
+        "SELECT status FROM seat_status WHERE seat_number=? FOR UPDATE", (seat_number,)
+    ).fetchone()
+    if not row or str(row["status"] or "").strip().lower() != SEAT_AVAILABLE:
+        raise ValueError(f"Seat {seat_number} is no longer available. Please pick another seat.")
+    conn.execute(
+        "UPDATE seat_status SET status=?, updated_at=now() WHERE seat_number=?",
+        (SEAT_OCCUPIED, seat_number),
+    )
+    conn.execute("""
+        INSERT INTO seat_assignments (seat_number, student_name, updated_at)
+        VALUES (?, ?, now())
+        ON CONFLICT (seat_number) DO UPDATE
+        SET student_name=EXCLUDED.student_name, updated_at=EXCLUDED.updated_at
+    """, (seat_number, student_name))
+
+
+def _release_student_seats(conn, *student_names):
+    """Clear the student's seat assignment(s) and mark those seats available."""
+    names = [n for n in {str(n).strip() for n in student_names if n} if n]
+    if not names:
+        return
+    placeholders = ", ".join("?" for _ in names)
+    seats = conn.execute(
+        f"UPDATE seat_assignments SET student_name=NULL, updated_at=now() "
+        f"WHERE student_name IN ({placeholders}) AND seat_number IS NOT NULL RETURNING seat_number",
+        tuple(names),
+    ).fetchall()
+    for row in seats:
+        conn.execute("""
+            INSERT INTO seat_status (seat_number, status, updated_at)
+            VALUES (?, ?, now())
+            ON CONFLICT (seat_number) DO UPDATE
+            SET status=EXCLUDED.status, updated_at=EXCLUDED.updated_at
+        """, (int(row["seat_number"]), SEAT_AVAILABLE))
+
+
 def get_all_seats():
     with get_connection() as conn:
         rows = conn.execute("""

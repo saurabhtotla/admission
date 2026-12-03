@@ -17,6 +17,7 @@ from database import (
     add_student,
     get_active_student_names,
     get_all_seats,
+    get_available_seats,
     get_recent_payments,
     get_student,
     get_student_payments,
@@ -491,6 +492,14 @@ with admission_tab:
     admission_form_tab, update_tab = st.tabs(["Admission Form", "Update Student"])
     with admission_form_tab:
         st.markdown("New Admission")
+        try:
+            available_seats = get_available_seats()
+        except DatabaseError:
+            logger.exception("Could not load available seats")
+            available_seats = []
+        st.caption(
+            f"Available seats ({len(available_seats)}): " + (", ".join(str(s) for s in available_seats) if available_seats else "none")
+        )
         with st.form("admission_form", clear_on_submit=True):
             name = st.text_input("Student name")
             mobile = st.text_input("Mobile number")
@@ -499,6 +508,7 @@ with admission_tab:
             education = st.text_input("Education / Class")
             gender = st.radio("Gender", ["M", "F"], horizontal=True)
             time_slot = st.radio("Time slot", ["FT", "HT1", "HT2"], horizontal=True, format_func=lambda x: {"FT":"Full Time","HT1":"Half Time 1","HT2":"Half Time 2"}[x])
+            seat_choice = st.selectbox("Seat (available only)", [None] + available_seats, format_func=lambda s: "No seat" if s is None else f"Seat {s}")
             photo = st.file_uploader("Student photo (optional)", type=["jpg", "jpeg", "png"])
             submit_admission = st.form_submit_button("Save Student")
         if submit_admission:
@@ -509,8 +519,8 @@ with admission_tab:
             else:
                 try:
                     photo_bytes = safe_photo(photo) if photo else None
-                    add_student(name.strip(), mobile.strip(), address.strip(), admission_date, education.strip(), gender, time_slot, photo_bytes)
-                    st.success("Student admission saved.")
+                    add_student(name.strip(), mobile.strip(), address.strip(), admission_date, education.strip(), gender, time_slot, photo_bytes, seat_number=seat_choice)
+                    st.success("Student admission saved." + (f" Seat {seat_choice} assigned." if seat_choice is not None else ""))
                     st.rerun()
                 except (DatabaseError, ValueError) as exc:
                     logger.exception("Admission save failed")
