@@ -429,7 +429,7 @@ def get_available_seats():
     """Seat numbers marked available in seat_status."""
     with get_connection() as conn:
         rows = conn.execute(
-            "SELECT seat_number FROM seat_status WHERE lower(trim(status))=? AND seat_number IS NOT NULL ORDER BY seat_number",
+            "SELECT seat_number FROM seat_status WHERE (trim(status))=? AND seat_number IS NOT NULL ORDER BY seat_number",
             (SEAT_AVAILABLE,),
         ).fetchall()
         return [int(row["seat_number"]) for row in rows]
