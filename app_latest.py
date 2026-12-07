@@ -169,8 +169,11 @@ def whatsapp_url(mobile, message=""):
     return url
 
 
-def render_clickable_student_table(df, student_col, mobile_col, message_builder=None):
-    """Render a compact HTML table where each student name opens WhatsApp with a prefilled message."""
+def render_clickable_student_table(df, student_col, mobile_col, message_builder=None, row_style=None):
+    """Render a compact HTML table where each student name opens WhatsApp with a prefilled message.
+
+    row_style: optional function(row) -> CSS string (or "") applied to that row.
+    """
     if df.empty:
         st.info("No records to display.")
         return
@@ -192,7 +195,9 @@ def render_clickable_student_table(df, student_col, mobile_col, message_builder=
             else:
                 display = html.escape(display)
             cells.append(f"<td>{display}</td>")
-        body_rows.append("<tr>" + "".join(cells) + "</tr>")
+        style = row_style(row) if row_style else ""
+        style_attr = f' style="{html.escape(style, quote=True)}"' if style else ""
+        body_rows.append(f"<tr{style_attr}>" + "".join(cells) + "</tr>")
     table_html = (
         '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse">'
         f'<thead><tr>{headers}</tr></thead><tbody>{"".join(body_rows)}</tbody></table></div>'
@@ -250,13 +255,29 @@ def render_payment_management(rows, key_prefix, title="Payment History", whatsap
     columns = ["ID", "Payment Date", "Student", "Method", "Amount", "Payment Month", "Comment"]
     payment_df = show_table(rows, columns)
     if whatsapp_links:
+        # Only the payments shown, plus their students' per-month totals: 1 connection, 2 queries.
+        shown_ids = [int(row[0]) for row in rows]
+        id_marks = ",".join("?" for _ in shown_ids)
         with get_connection() as conn:
             mobile_rows = conn.execute(
-                """SELECT p.id AS payment_id, p."studentId" AS student_id, s.mobile AS mobile,
+                f"""SELECT p.id AS payment_id, p."studentId" AS student_id, s.mobile AS mobile,
                           COALESCE(p.is_message_sent, 0) AS is_message_sent
                    FROM payment_details p LEFT JOIN student_details s ON s.id = p."studentId"
-                """
+                   WHERE p.id IN ({id_marks})
+                """,
+                shown_ids,
             ).fetchall()
+            shown_student_ids = sorted({int(r["student_id"]) for r in mobile_rows if r["student_id"] is not None})
+            month_totals = {}
+            if shown_student_ids:
+                sid_marks = ",".join("?" for _ in shown_student_ids)
+                for r in conn.execute(
+                    f"""SELECT "studentId" AS student_id, payment_of_month, COALESCE(SUM(amount), 0) AS total_paid
+                        FROM payment_details WHERE "studentId" IN ({sid_marks})
+                        GROUP BY "studentId", payment_of_month""",
+                    shown_student_ids,
+                ).fetchall():
+                    month_totals[(int(r["student_id"]), r["payment_of_month"])] = float(r["total_paid"] or 0)
         payment_info = {
             int(r["payment_id"]): {
                 "student_id": r["student_id"],
@@ -296,13 +317,8 @@ def render_payment_management(rows, key_prefix, title="Payment History", whatsap
             total_paid = amount
             if student_id is not None and payment_month:
                 try:
-                    with get_connection() as conn:
-                        paid_row = conn.execute(
-                            'SELECT COALESCE(SUM(amount), 0) AS total_paid FROM payment_details WHERE "studentId" = ? AND payment_of_month = ?',
-                            (int(student_id), payment_month),
-                        ).fetchone()
-                    total_paid = float(paid_row["total_paid"] or 0)
-                except (DatabaseError, TypeError, ValueError):
+                    total_paid = month_totals.get((int(student_id), payment_month), 0.0)
+                except (TypeError, ValueError):
                     total_paid = amount
             applicable_fee = fee_amount_for_payment_date(row.get("Payment Date"))
             outstanding = max(0.0, applicable_fee - total_paid)
@@ -372,7 +388,7 @@ def render_payment_management(rows, key_prefix, title="Payment History", whatsap
                         (1 if sent_flag else 0, int(selected_id)),
                     )
                 st.success("WhatsApp message status updated.")
-                st.rerun()
+                refresh_data()
         except DatabaseError as exc:
             logger.exception("Could not update WhatsApp message status")
             st.error(f"Could not update WhatsApp message status: {exc}")
@@ -407,7 +423,7 @@ def render_payment_management(rows, key_prefix, title="Payment History", whatsap
         try:
             update_payment(selected_id, selected_student_id, payment_date, method, amount, payment_month, comment)
             st.success(f"Transaction #{selected_id} updated successfully.")
-            st.rerun()
+            refresh_data()
         except (DatabaseError, ValueError) as exc:
             logger.exception("Payment update failed")
             st.error(f"Could not update payment: {exc}")
@@ -422,18 +438,82 @@ def render_payment_management(rows, key_prefix, title="Payment History", whatsap
             try:
                 delete_payment(selected_id)
                 st.success(f"Transaction #{selected_id} deleted.")
-                st.rerun()
+                refresh_data()
             except (DatabaseError, ValueError) as exc:
                 logger.exception("Payment deletion failed")
                 st.error(f"Could not delete payment: {exc}")
 
+# -------------------- Read cache --------------------
+# Streamlit re-runs this script on every click. Cache read-only queries for a
+# short time so widget changes don't go back to Supabase; refresh_data() clears
+# the cache right after any write so saved changes show immediately. Changes
+# made outside this app show within DATA_CACHE_SECONDS.
+DATA_CACHE_SECONDS = 60
+_cached = st.cache_data(ttl=DATA_CACHE_SECONDS, show_spinner=False)
+
+get_students = _cached(get_students)
+get_all_students = _cached(get_all_students)
+get_active_student_names = _cached(get_active_student_names)
+get_student = _cached(get_student)
+get_student_payments = _cached(get_student_payments)
+get_recent_payments = _cached(get_recent_payments)
+get_all_seats = _cached(get_all_seats)
+get_available_seats = _cached(get_available_seats)
+get_payment = _cached(get_payment)
+getCurrentMonthPaymentRemainingDetails_v1 = _cached(getCurrentMonthPaymentRemainingDetails_v1)
+
+
+@_cached
+def load_directory_meta():
+    with get_connection() as conn:
+        return [dict(row) for row in conn.execute(
+            """SELECT id, student_name, mobile, admission_date, "isActive"
+               FROM student_details
+               WHERE "isActive" IN (0, 1)
+               ORDER BY admission_date ASC, student_name ASC"""
+        ).fetchall()]
+
+
+@_cached
+def load_fee_report_data():
+    with get_connection() as conn:
+        fee_rows = [dict(row) for row in conn.execute(
+            """SELECT id, payment_date, "studentId", payment_of_month, amount
+               FROM payment_details"""
+        ).fetchall()]
+        status_rows = [dict(row) for row in conn.execute(
+            """SELECT id, student_name, admission_date, "withdrawDate", "isActive"
+               FROM student_details"""
+        ).fetchall()]
+    return fee_rows, status_rows
+
+
+@_cached
+def load_student_report_rows():
+    with get_connection() as conn:
+        return [dict(row) for row in conn.execute(
+            """SELECT id, student_name AS name, mobile, admission_date,
+                      gender, time_slot, "isActive" AS active
+               FROM student_details
+               ORDER BY admission_date, student_name"""
+        ).fetchall()]
+
+
+def refresh_data():
+    """Call after any write: drop cached reads, then re-run the page."""
+    st.cache_data.clear()
+    st.rerun()
+
+
 st.markdown("Dnyansagar Abhyasika — Student & Fees Management")
 
-payment_tab, students_tab, admission_tab, seats_tab, history_tab, remaining_tab, active_students_tab, report_tab = st.tabs(
-    ["Payment", "Students", "Admission", "Seat Allocation", "Recent Payments", "Current Month Remaining Fees", "Active Students", "Monthly Report"]
-)
+# Only the selected section runs, so a click only queries what is on screen
+# (st.tabs would run every tab's queries on every click).
+SECTIONS = ["Payment", "Students", "Admission", "Seat Allocation", "Recent Payments", "Current Month Remaining Fees", "Active Students", "Monthly Report"]
+section = st.radio("Section", SECTIONS, horizontal=True, key="active_section", label_visibility="collapsed")
+st.divider()
 
-with payment_tab:
+if section == "Payment":
     st.markdown("Record a Payment")
     student_names = get_active_student_names()
     if len(student_names) <= 1:
@@ -451,12 +531,12 @@ with payment_tab:
             try:
                 add_payment(payment_date, student_name, method, amount, comment, payment_month)
                 st.success("Payment saved successfully.")
-                st.rerun()
+                refresh_data()
             except (DatabaseError, ValueError) as exc:
                 logger.exception("Payment save failed")
                 st.error(f"Could not save payment: {exc}")
 
-with students_tab:
+if section == "Students":
     st.markdown("Student Details")
     students = get_students()
     if students:
@@ -488,7 +568,7 @@ with students_tab:
     else:
         st.info("No students have been added yet.")
 
-with admission_tab:
+if section == "Admission":
     admission_form_tab, update_tab = st.tabs(["Admission Form", "Update Student"])
     with admission_form_tab:
         st.markdown("New Admission")
@@ -521,7 +601,7 @@ with admission_tab:
                     photo_bytes = safe_photo(photo) if photo else None
                     add_student(name.strip(), mobile.strip(), address.strip(), admission_date, education.strip(), gender, time_slot, photo_bytes, seat_number=seat_choice)
                     st.success("Student admission saved." + (f" Seat {seat_choice} assigned." if seat_choice is not None else ""))
-                    st.rerun()
+                    refresh_data()
                 except (DatabaseError, ValueError) as exc:
                     logger.exception("Admission save failed")
                     st.error(f"Could not save admission: {exc}")
@@ -554,12 +634,12 @@ with admission_tab:
                         photo_bytes = safe_photo(new_photo) if replace_photo and new_photo else current["photo"]
                         update_student(current["id"], new_name.strip(), new_mobile.strip(), new_address.strip(), new_admission_date, new_education.strip(), new_gender, new_slot, active, photo_bytes)
                         st.success("Student details updated.")
-                        st.rerun()
+                        refresh_data()
                     except (DatabaseError, ValueError) as exc:
                         logger.exception("Student update failed")
                         st.error(f"Could not update student: {exc}")
 
-with seats_tab:
+if section == "Seat Allocation":
     st.markdown("Seat Allocation")
     students = get_students()
     if students:
@@ -572,7 +652,7 @@ with seats_tab:
             try:
                 update_seat(choices[selected_label], seat_number.strip() or None)
                 st.success("Seat allocation updated.")
-                st.rerun()
+                refresh_data()
             except DatabaseError as exc:
                 logger.exception("Seat allocation failed")
                 st.error(f"Could not update seat: {exc}")
@@ -583,15 +663,15 @@ with seats_tab:
     else:
         st.info("No seat allocations yet.")
 
-with history_tab:
+if section == "Recent Payments":
     st.markdown("Recent Payments — Update or Delete")
     recent = get_recent_payments(10)
     render_payment_management(recent, "recent_payments", title="Last 10 Payments", whatsapp_links=True)
 
 
-with remaining_tab:
+if section == "Current Month Remaining Fees":
     st.markdown("Current Month Remaining Payment Details")
-    st.caption("Active students whose current-month payment due date has arrived and who have no payment recorded this calendar month.")
+    #st.caption("Active students whose current-month payment due date has arrived and who have no payment recorded this calendar month.")
 
     try:
         remaining_rows, remaining_columns = getCurrentMonthPaymentRemainingDetails_v1()
@@ -600,16 +680,33 @@ with remaining_tab:
             remaining_df.columns = [
                 "Student Name", "Mobile", "Admission Date", "Due Date", "Active"
             ]
+            OVERDUE_HIGHLIGHT_DAYS = 3
+
+            def days_overdue(row):
+                try:
+                    due_date = pd.to_datetime(row.get("Due Date")).date()
+                    return max(0, (date.today() - due_date).days)
+                except (ValueError, TypeError):
+                    return 0
+
+            overdue_count = sum(days_overdue(r) > OVERDUE_HIGHLIGHT_DAYS for _, r in remaining_df.iterrows())
             st.metric("Students with Remaining Payment", len(remaining_df))
+            # st.markdown(
+            #     f'<span style="display:inline-block;padding:2px 8px;border-radius:4px;'
+            #     f'background:rgba(255,75,75,0.22);border-left:4px solid #ff4b4b;">'
+            #     f'Highlighted: overdue by more than {OVERDUE_HIGHLIGHT_DAYS} days ({overdue_count})</span>',
+            #     unsafe_allow_html=True,
+            # )
             reminder_month = date.today().strftime("%b-%Y")
+
+            def overdue_row_style(row):
+                if days_overdue(row) > OVERDUE_HIGHLIGHT_DAYS:
+                    return "background:rgba(255,75,75,0.22);box-shadow:inset 4px 0 0 #ff4b4b;font-weight:600;"
+                return ""
+
             def pending_fee_message(row):
                 student_name = str(row.get("Student Name", "")).strip()
-                due_date_value = row.get("Due Date")
-                try:
-                    due_date = pd.to_datetime(due_date_value).date()
-                    overdue_days = max(0, (date.today() - due_date).days)
-                except (ValueError, TypeError):
-                    overdue_days = 0
+                overdue_days = days_overdue(row)
                 return (
                     f"Hi {student_name},\n"
                     f"This is a reminder that your fee payment is overdue by {overdue_days} days.\n"
@@ -624,7 +721,8 @@ with remaining_tab:
                     f"Dnyansagar Abhyasika"
                 )
             render_clickable_student_table(
-                remaining_df, "Student Name", "Mobile", message_builder=pending_fee_message
+                remaining_df, "Student Name", "Mobile", message_builder=pending_fee_message,
+                row_style=overdue_row_style,
             )
             st.caption("Click a student's name to open WhatsApp with a pre-typed message. Review it and press Send.")
             st.download_button(
@@ -640,19 +738,13 @@ with remaining_tab:
         st.error(f"Could not load current-month remaining payment details: {exc}")
 
 
-with active_students_tab:
+if section == "Active Students":
     st.markdown("Student Directory")
     st.caption("Choose the student status and search by name. Photos are loaded only when you click 'Load Images'.")
 
     try:
         # IMPORTANT: Do not select the image BLOB here. This keeps the tab lightweight on startup.
-        with get_connection() as conn:
-            student_meta_rows = conn.execute(
-                """SELECT id, student_name, mobile, admission_date, "isActive"
-                   FROM student_details
-                   WHERE "isActive" IN (0, 1)
-                   ORDER BY admission_date ASC, student_name ASC"""
-            ).fetchall()
+        student_meta_rows = load_directory_meta()
 
         if not student_meta_rows:
             st.info("No student records found.")
@@ -764,7 +856,7 @@ with active_students_tab:
         st.error(f"Could not load student directory: {exc}")
 
 
-with report_tab:
+if section == "Monthly Report":
     st.markdown("Monthly Student Report")
     st.caption("Monthly counts are based on each student's admission date. Half Time includes HT1 and HT2.")
 
@@ -775,20 +867,12 @@ with report_tab:
         "Active students are counted as of the last day of the selected month."
     )
     try:
-        with get_connection() as conn:
-            # Fetch payments and student details separately to avoid JOIN parsing
-            # problems on databases migrated from older SQLite/MySQL schemas.
-            fee_rows = conn.execute(
-                """SELECT id, payment_date, "studentId", payment_of_month, amount
-                   FROM payment_details"""
-            ).fetchall()
-            status_rows = conn.execute(
-                """SELECT id, student_name, admission_date, "withdrawDate", "isActive"
-                   FROM student_details"""
-            ).fetchall()
+        # Payments and student details are fetched separately to avoid JOIN parsing
+        # problems on databases migrated from older SQLite/MySQL schemas.
+        fee_rows, status_rows = load_fee_report_data()
 
-        fees_df = pd.DataFrame([dict(row) for row in fee_rows])
-        status_df = pd.DataFrame([dict(row) for row in status_rows])
+        fees_df = pd.DataFrame(fee_rows)
+        status_df = pd.DataFrame(status_rows)
         if not fees_df.empty:
             student_names = (
                 status_df.set_index("id")["student_name"].to_dict()
@@ -907,14 +991,7 @@ with report_tab:
         st.error(f"Could not load monthly fees summary: {exc}")
 
     try:
-        with get_connection() as conn:
-            report_rows = conn.execute(
-                """SELECT id, student_name AS name, mobile, admission_date,
-                          gender, time_slot, "isActive" AS active
-                   FROM student_details
-                   ORDER BY admission_date, student_name"""
-            ).fetchall()
-        report_df = pd.DataFrame([dict(row) for row in report_rows])
+        report_df = pd.DataFrame(load_student_report_rows())
     except (DatabaseError, pd.errors.DatabaseError) as exc:
         logger.exception("Could not load monthly student report")
         st.error(f"Could not load report: {exc}")

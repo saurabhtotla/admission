@@ -137,6 +137,16 @@ class _Connection:
 # -------------------- Connection pool --------------------
 _POOL = None
 _POOL_LOCK = threading.Lock()
+_IDLE_CHECK_SECONDS = 60
+_LAST_CHECKOUT = {}  # id(connection) -> monotonic time it was last handed out
+
+
+def _check_if_idle(conn):
+    """Ping the server only if this connection has been unused for a while."""
+    now = time.monotonic()
+    if now - _LAST_CHECKOUT.get(id(conn), 0.0) > _IDLE_CHECK_SECONDS:
+        ConnectionPool.check_connection(conn)
+    _LAST_CHECKOUT[id(conn)] = now
 
 
 def _get_pool():
@@ -171,8 +181,11 @@ def _get_pool():
                     # prepare_threshold=None keeps it compatible with the
                     # Supabase transaction pooler (port 6543).
                     kwargs={"prepare_threshold": None},
-                    check=ConnectionPool.check_connection,
+                    # Health-check only connections that sat idle for a while,
+                    # instead of an extra network round trip before every query.
+                    check=_check_if_idle,
                     max_idle=300,
+                    max_lifetime=1800,
                     timeout=30,
                     open=True,
                 )
@@ -393,7 +406,7 @@ def add_payment(payment_date, student_name, method, amount, comment, payment_mon
         ))
 
 
-def _payment_rows(where_sql="", params=(), limit=None):
+def _payment_rows(where_sql="", params=(), limit=None, order_sql="p.payment_date DESC, p.id DESC"):
     sql = """
         SELECT p.id, p.payment_date, COALESCE(s.student_name, '[Student not found]') AS student_name,
                COALESCE(pm.method, CAST(p.payment_method AS TEXT)) AS method,
@@ -404,7 +417,7 @@ def _payment_rows(where_sql="", params=(), limit=None):
     """
     if where_sql:
         sql += " WHERE " + where_sql
-    sql += " ORDER BY p.payment_date DESC, p.id DESC"
+    sql += " ORDER BY " + order_sql
     if limit is not None:
         sql += " LIMIT ?"
         params = tuple(params) + (int(limit),)
@@ -413,7 +426,7 @@ def _payment_rows(where_sql="", params=(), limit=None):
 
 
 def get_recent_payments(limit=10):
-    return _payment_rows(limit=limit)
+    return _payment_rows(limit=limit, order_sql="p.id DESC")
 
 
 def get_student_payments(student_name):
